@@ -1,308 +1,291 @@
 #!/usr/bin/env python3
-"""Undervisited Radar -- rank the next Roblox breakout (make.fun program/v1).
+"""Undervisited Radar: rank the games under 25,000 visits most likely to break out.
 
-Python 3.13, standard library only, fully deterministic: no randomness, no
-clock, no dict-iteration-order dependence.  Each heat reads the single
-<id>.in JSON snapshot from the input directory and writes {"ranked": [...]}
-to <id>.out in the output directory.  The container mounts /input and
-/output; the process driver passes the same directories through
-MAKEFUN_INPUT_DIR / MAKEFUN_OUTPUT_DIR.
+The method (round-2 final): Theil-Sen robust growth slope on log daily visits,
+a retention multiplier on the growth rate, a 30-day exponential extrapolation
+scored as ln(projected / 100000); games without enough history use a level x
+growth-multiple branch instead. One explicit penalty for a spike that fades,
+and one for an implausibly high favorites share. The number of picks comes from
+the kind of week the snapshot shows.
 
-Method (faithful implementation of the synthesis brief; the constants below
-are fitted values and must not be retuned):
-
-* Main branch (>= 5 nonzero days and age > 4): Theil-Sen slope on log daily
-  visits, robust intercept, level = 0.5 * fitted level + 0.5 * last-3-day
-  mean, a retention multiplier on the slope, growth clamped to
-  [-0.02, 0.20], 30-day exponential projection, score = ln(projected/1e5).
-* Newborn branch (fewer than 5 nonzero days or age <= 4): recent level
-  (last day when age <= 1) times a growth factor G with fav/sess
-  multipliers, 30-day linear projection, same score scale.
-* Decayed-spike penalty: main-branch games age >= 5 whose peak day is
-  >= 3x the other days and sits at index <= n-3 with the following days
-  averaging < 0.35 of the peak lose 1.5 from their score.  Newborns are
-  exempt; no other explicit spike handling is applied.
-* Week type: drift (median Theil-Sen slope of games with visits >= 25000)
-  and mr (median second-half / first-half visit ratio) classify the week;
-  oldg and plat only cross-check the gray zone around the empty-list rule.
-* Pick caps: viral 10, normal 5, quiet 3, none 0 (empty list), gray 2.
-  Only games with score > 0 are emitted; shortfalls are not backfilled.
+Standard library only, no network, no randomness, no external files.
+Reads /input/<id>.in and writes /output/<id>.out (MAKEFUN_INPUT_DIR /
+MAKEFUN_OUTPUT_DIR stand in for those on a host driver); `main.py <in> <out>`
+runs one snapshot.
 """
 
 import json
 import math
 import os
-import statistics
+import sys
 
-# ---- constants (synthesis brief; fitted values, do not retune) ----
-TARGET = 100000.0           # breakout line: projected visits after 30 days
-VISIT_CAP = 25000           # candidates: visits strictly below this
-HORIZON = 30                # projection horizon in days
-
-RET_FAV_WEIGHT = 0.25       # retention multiplier: favorites term
-RET_FAV_BASE = 0.05
-RET_SESS_WEIGHT = 0.125     # retention multiplier: session term
-RET_SESS_BASE = 13.0
-RET_SESS_SCALE = 7.0
-RET_MIN, RET_MAX = 0.6, 1.4
-GROWTH_MIN, GROWTH_MAX = -0.02, 0.20
-
-NEW_G = 2.5                 # newborn branch growth factor
-NEW_FAV_BASE = 0.07
-NEW_FAV_CAP = 1.5
-NEW_SESS_BASE = 18.0
-NEW_SESS_CAP = 1.5
-
-DRIFT_NONE = -0.018         # week classification thresholds (main rule)
-MR_NONE = 0.92
+# --- Round-1 constants (do not tune) -----------------------------------------
+VISIT_CAP = 25000.0          # only games with visits < 25,000 may be picked
+SCORE_TARGET = 100000.0      # score = ln(projected / 100000)
+HORIZON = 30                 # days of extrapolation
+RET_FAV_W = 0.25             # ret: favorites weight
+RET_FAV_BASE = 0.05          # ret: favorites reference
+RET_SESS_W = 0.125           # ret: session weight
+RET_SESS_BASE = 13.0         # ret: session reference (also the missing-session value)
+RET_SESS_SPAN = 7.0
+RET_LO = 0.6                 # ret clamp
+RET_HI = 1.4
+G_LO = -0.02                 # effective daily growth clamp
+G_HI = 0.20
+NEW_G = 2.5                  # newborn growth multiple
+NEW_FAV_BASE = 0.07          # newborn favorites reference
+NEW_SESS_BASE = 18.0         # newborn session reference (also the missing-session value)
+NEW_CAP = 1.5                # cap of both newborn factors
+MIN_NZ_MAIN = 5              # main branch: nonzero days needed
+MIN_AGE_MAIN = 4             # main branch: age must exceed this
+SPIKE_MIN = 3.0              # spike ratio that arms the penalty
+SPIKE_PENALTY = 1.5          # faded-spike penalty
+DRIFT_NONE = -0.018          # week type: drift at or below this ...
+MR_NONE = 0.92               # ... and mr below this: no breakouts
 MR_VIRAL = 1.15
 MR_NORMAL = 1.00
-
-OLDG_STRONG = 0.92          # gray-zone cross-check thresholds
+OLDG_STRONG = 0.92           # grey-zone cross-check thresholds
 PLAT_STRONG = 1.08
-OLDG_EXTREME = 0.90
-PLAT_EXTREME = 1.02
-OLDG_MIN_SAMPLE = 20
+OLDG_LOW = 0.90
+PLAT_LOW = 1.02
+PICKS_VIRAL = 10
+PICKS_NORMAL = 5
+PICKS_QUIET = 3
+PICKS_GREY = 2
 
-SPIKE_MIN_RATIO = 3.0       # decayed-spike penalty (main branch, age >= 5)
-SPIKE_POST_MAX = 0.35
-SPIKE_PENALTY = 1.5
-
-PICK_CAPS = {"viral": 10, "normal": 5, "quiet": 3, "none": 0, "gray": 2}
-
-
-def _mean(xs):
-    return sum(xs) / len(xs) if xs else 0.0
-
-
-def _median(xs):
-    return statistics.median(xs) if xs else None
+# --- Round-2 constants (the four changes) -------------------------------------
+POST_SLOPE_MAX = -0.10       # change 1: post-peak log-decay slope that marks a faded spike
+FAV_PENALTY_T = 0.15         # change 4: favorites share at or above this ...
+FAV_PENALTY = 1.0            # ... costs this much score
+RAMP_SESS_GATE = 18.0        # change 3: the session gate (the round-1 newborn session base)
 
 
-def _clamp(x, lo, hi):
+def median(values):
+    """Median; the mean of the two middle values for an even count."""
+    vals = sorted(values)
+    n = len(vals)
+    if n == 0:
+        return None
+    if n % 2 == 1:
+        return vals[n // 2]
+    return 0.5 * (vals[n // 2 - 1] + vals[n // 2])
+
+
+def clamp(x, lo, hi):
     return lo if x < lo else hi if x > hi else x
 
 
-def ts_slope(d):
-    """Theil-Sen slope of ln(daily visits) over the nonzero days.
-
-    Median of (ln d[j] - ln d[i]) / (j - i) over all nonzero index pairs
-    i < j.  None when fewer than two nonzero days (no pair exists).
-    """
+def theil_sen(d):
+    """(slope, intercept) of ln d over the nonzero days, by Theil-Sen."""
     nz = [i for i, x in enumerate(d) if x > 0]
     if len(nz) < 2:
         return None
-    logs = [math.log(d[i]) for i in nz]
     slopes = []
     for a in range(len(nz)):
+        i = nz[a]
+        li = math.log(d[i])
         for b in range(a + 1, len(nz)):
-            slopes.append((logs[b] - logs[a]) / (nz[b] - nz[a]))
-    return statistics.median(slopes)
+            j = nz[b]
+            slopes.append((math.log(d[j]) - li) / (j - i))
+    s = median(slopes)
+    if s is None:
+        return None
+    intercepts = [math.log(d[i]) - s * i for i in nz]
+    return s, median(intercepts)
 
 
-def decayed_spike(d):
-    """True for a decayed spike: a day >= 3x the other days' mean (+10)
-    that sits at index <= n-3 and whose following days average < 0.35 of
-    the spike day (+1).  Windows scale with n; only used on the main
-    branch with age >= 5.
+def post_peak_slope(d, imx):
+    """OLS slope of ln(d) against the day offset after the peak, /day.
+
+    Only days after the peak with d > 0 take part; None when fewer than two
+    points are left, so no slope can be estimated.
     """
-    n = len(d)
-    if n < 3:
-        return False
-    mx = max(d)
-    imx = d.index(mx)  # first occurrence
-    if imx > n - 3:
-        return False
-    other = (sum(d) - mx) / (n - 1)
-    if mx / (other + 10.0) < SPIKE_MIN_RATIO:
-        return False
-    post = d[imx + 1:]  # nonempty: imx <= n - 3
-    return _mean(post) / (mx + 1.0) < SPIKE_POST_MAX
+    pts = []
+    for k, idx in enumerate(range(imx + 1, len(d))):
+        if d[idx] > 0:
+            pts.append((float(k), math.log(d[idx])))
+    if len(pts) < 2:
+        return None
+    n = float(len(pts))
+    mx = sum(p[0] for p in pts) / n
+    my = sum(p[1] for p in pts) / n
+    num = sum((p[0] - mx) * (p[1] - my) for p in pts)
+    den = sum((p[0] - mx) ** 2 for p in pts)
+    if den == 0.0:
+        return None
+    return num / den
 
 
-def game_score(g):
-    """Return (score, level) for one candidate game.
+class Game:
+    __slots__ = ("id", "visits", "fav", "sess", "sess_missing", "age", "d",
+                 "n", "nz", "first_nz", "last_nz", "half1", "half2")
 
-    score = ln(projected / TARGET), guarded against projected <= 0 so an
-    extreme snapshot cannot raise math.log(0); level is the tie-break key
-    (the fitted level on the main branch, level2 on the newborn branch).
-    All windows scale with the actual series length n (ex1 has 7 days).
-    """
-    d = g.get("daily_visits") or []
-    n = len(d)
-    visits = float(g.get("visits") or 0)
-    favorites = g.get("favorites")
-    fav = float(favorites) / visits if favorites is not None and visits > 0 else 0.0
-    sess_raw = g.get("avg_session_min")
-    age = g.get("days_since_release") or 0
-    nz = [i for i, x in enumerate(d) if x > 0]
-    last3 = d[max(0, n - 3):]
-    penalty = 0.0
-
-    if len(nz) >= 5 and age > 4:
-        # Main branch: robust slope, robust intercept, blended level.
-        s = ts_slope(d)
-        assert s is not None  # len(nz) >= 5 guarantees at least one pair
-        b = statistics.median([math.log(d[i]) - s * i for i in nz])
-        l_fit = math.exp(b + (n - 1) * s)
-        level = 0.5 * l_fit + 0.5 * _mean(last3)
-        # Missing session counts as the baseline (its ret term is zero).
-        sess = float(sess_raw) if sess_raw is not None else RET_SESS_BASE
-        ret = _clamp(
-            1.0
-            + RET_FAV_WEIGHT * (fav - RET_FAV_BASE) / RET_FAV_BASE
-            + RET_SESS_WEIGHT * (sess - RET_SESS_BASE) / RET_SESS_SCALE,
-            RET_MIN,
-            RET_MAX,
-        )
-        growth = _clamp(s * ret, GROWTH_MIN, GROWTH_MAX)
-        base = 1.0 + growth
-        projected = visits + sum(level * base ** t for t in range(1, HORIZON + 1))
-        # Explicit decayed-spike penalty: main branch only, age >= 5.
-        if age >= 5 and decayed_spike(d):
-            penalty = SPIKE_PENALTY
-    else:
-        # Newborn branch: current level times a growth factor, no slope fit.
-        level = float(d[n - 1]) if age <= 1 and n > 0 else _mean(last3)
-        # Missing session counts as the newborn baseline.
-        sess = float(sess_raw) if sess_raw is not None else NEW_SESS_BASE
-        factor = (
-            NEW_G
-            * (0.7 + 0.6 * min(fav / NEW_FAV_BASE, NEW_FAV_CAP))
-            * (0.8 + 0.4 * min(sess / NEW_SESS_BASE, NEW_SESS_CAP))
-        )
-        projected = visits + HORIZON * level * factor
-
-    score = math.log(projected / TARGET) if projected > 0 else float("-inf")
-    return score - penalty, level
+    def __init__(self, raw):
+        self.id = str(raw.get("id", ""))
+        self.visits = float(raw.get("visits", 0) or 0)
+        favorites = float(raw.get("favorites", 0) or 0)
+        self.fav = favorites / self.visits if self.visits > 0 else 0.0
+        sess = raw.get("avg_session_min", None)
+        self.sess_missing = sess is None
+        self.sess = 0.0 if self.sess_missing else float(sess)
+        age = raw.get("days_since_release", None)
+        self.age = 0 if age is None else int(age)
+        d = [float(x) for x in (raw.get("daily_visits") or [])]
+        self.d = d if d else [0.0]
+        self.n = len(self.d)
+        nz = [i for i, x in enumerate(self.d) if x > 0]
+        self.nz = len(nz)
+        self.first_nz = nz[0] if nz else 0
+        self.last_nz = nz[-1] if nz else 0
+        h = self.n // 2
+        self.half1 = sum(self.d[:h])
+        self.half2 = sum(self.d[h:])
 
 
-def week_metrics(games):
-    """Week-level signals over ALL games (not just candidates).
-
-    drift: median TS slope of games with visits >= 25000 (games with fewer
-           than 2 nonzero days do not participate).
-    mr:    median of second-half / first-half sums over games whose first
-           half sums to more than 20; halves split at n // 2.
-    oldg:  median of (second + 20) / (first + 20) over games age >= 90;
-           with fewer than 20 such games it degrades to the same median
-           over all games and the gray-zone review becomes advisory only.
-    plat:  total second-half visits / total first-half visits.
-    """
+def week_signals(games):
+    """drift, mr (main classifiers) and oldg, plat (grey-zone cross-check)."""
     slopes = []
-    ratios = []
-    old_ratios = []
-    all_ratios = []
-    first_total = 0.0
-    second_total = 0.0
     for g in games:
-        d = g.get("daily_visits") or []
-        half = len(d) // 2
-        first = float(sum(d[:half]))
-        second = float(sum(d[half:]))
-        first_total += first
-        second_total += second
-        smoothed = (second + 20.0) / (first + 20.0)
-        all_ratios.append(smoothed)
-        if (g.get("visits") or 0) >= VISIT_CAP:
-            s = ts_slope(d)
-            if s is not None:
-                slopes.append(s)
-        if first > 20.0:
-            ratios.append(second / first)
-        if (g.get("days_since_release") or 0) >= 90:
-            old_ratios.append(smoothed)
-    oldg_weak = len(old_ratios) < OLDG_MIN_SAMPLE
-    return {
-        "drift": _median(slopes),
-        "mr": _median(ratios),
-        "oldg": _median(old_ratios) if not oldg_weak else _median(all_ratios),
-        "plat": second_total / first_total if first_total > 0 else 1.0,
-        "oldg_weak": oldg_weak,
-    }
+        if g.visits >= VISIT_CAP:
+            ts = theil_sen(g.d)
+            if ts is not None:
+                slopes.append(ts[0])
+    drift = median(slopes)
+    drift = 0.0 if drift is None else drift
+
+    ratios = [g.half2 / g.half1 for g in games if g.half1 > 20.0]
+    mr = median(ratios)
+    mr = 1.0 if mr is None else mr
+
+    old = [(g.half2 + 20.0) / (g.half1 + 20.0) for g in games if g.age >= 90]
+    if len(old) < 20:
+        old = [(g.half2 + 20.0) / (g.half1 + 20.0) for g in games]
+    oldg = median(old)
+    oldg = 1.0 if oldg is None else oldg
+
+    tot1 = sum(g.half1 for g in games)
+    tot2 = sum(g.half2 for g in games)
+    plat = tot2 / tot1 if tot1 > 0 else 1.0
+    return drift, mr, oldg, plat
 
 
-def _classify_mr(mr):
-    if mr is None:
-        return "quiet"
+def pick_budget(games):
+    """How many picks this week allows; 0 means an empty list."""
+    drift, mr, oldg, plat = week_signals(games)
+    drift_low = drift <= DRIFT_NONE
+    mr_low = mr < MR_NONE
+    if drift_low and mr_low:
+        # No-breakout week, unless both cross-check signals strongly disagree.
+        if oldg >= OLDG_STRONG and plat >= PLAT_STRONG:
+            return PICKS_GREY
+        return 0
+    if drift_low != mr_low:
+        # Grey zone: one signal alone, empty only on an extreme cross-check.
+        if oldg < OLDG_LOW or plat < PLAT_LOW:
+            return 0
+        return PICKS_GREY
     if mr >= MR_VIRAL:
-        return "viral"
+        return PICKS_VIRAL
     if mr >= MR_NORMAL:
-        return "normal"
-    return "quiet"
+        return PICKS_NORMAL
+    return PICKS_QUIET
 
 
-def decide_week(m):
-    """Return (label, pick_cap, gray_used) from the week metrics.
+def score_game(g):
+    """(score, level) of one eligible game."""
+    d = g.d
+    n = g.n
+    last3 = sum(d[-3:]) / float(min(3, n))
+    main = g.nz >= MIN_NZ_MAIN and g.age > MIN_AGE_MAIN
 
-    Main rule: drift <= -0.018 AND mr < 0.92 -> no-breakout week (empty).
-    Gray zone (only when the AND is split or the cross-checks strongly
-    oppose): see the brief's table.  Empty lists are never decided by
-    game-score thresholds.
-    """
-    drift = m["drift"]
-    mr = m["mr"]
-    oldg = m["oldg"]
-    plat = m["plat"]
-    c1 = drift is not None and drift <= DRIFT_NONE
-    c2 = mr is not None and mr < MR_NONE
-    if c1 and c2:
-        if (
-            not m["oldg_weak"]
-            and oldg is not None
-            and oldg >= OLDG_STRONG
-            and plat >= PLAT_STRONG
-        ):
-            # Both AND legs hold but the cross-checks strongly oppose:
-            # treat as a quiet week and emit the top 2.
-            return "gray", PICK_CAPS["gray"], True
-        return "none", PICK_CAPS["none"], False
-    if c1 != c2:
-        if m["oldg_weak"]:
-            # Cross-checks unreliable: the main rule alone decides.
-            label = _classify_mr(mr)
-            return label, PICK_CAPS[label], False
-        if (oldg is not None and oldg < OLDG_EXTREME) or plat < PLAT_EXTREME:
-            # One AND leg plus an extreme-low cross-check: empty list.
-            return "none", PICK_CAPS["none"], True
-        return "gray", PICK_CAPS["gray"], True
-    label = _classify_mr(mr)
-    return label, PICK_CAPS[label], False
+    if main:
+        ts = theil_sen(d)
+        if ts is None:
+            return -math.inf, 0.0
+        s, b = ts
+        level = 0.5 * math.exp(b + (n - 1) * s) + 0.5 * last3
+        sess = RET_SESS_BASE if g.sess_missing else g.sess
+        ret = clamp(1.0 + RET_FAV_W * (g.fav - RET_FAV_BASE) / RET_FAV_BASE
+                    + RET_SESS_W * (sess - RET_SESS_BASE) / RET_SESS_SPAN,
+                    RET_LO, RET_HI)
+        growth = clamp(s * ret, G_LO, G_HI)
+        projected = g.visits
+        for t in range(1, HORIZON + 1):
+            projected += level * (1.0 + growth) ** t
+        score = math.log(projected / SCORE_TARGET) if projected > 0 else -math.inf
+
+        # Change 1: a spike that fades -- the log slope after the peak is steeply negative.
+        if g.age >= 5:
+            mx = max(d)
+            imx = d.index(mx)
+            other = (sum(d) - mx) / float(n - 1) if n > 1 else 0.0
+            spike = mx / (other + 10.0)
+            if imx <= n - 3 and spike >= SPIKE_MIN:
+                ps = post_peak_slope(d, imx)
+                if ps is not None and ps <= POST_SLOPE_MAX:
+                    score -= SPIKE_PENALTY
+    else:
+        level = d[-1] if g.age <= 1 else last3
+        sess = NEW_SESS_BASE if g.sess_missing else g.sess
+        fav_term = min(g.fav / NEW_FAV_BASE, NEW_CAP)
+        # Change 2: the newborn favorites factor is squared.
+        growth_multiple = (NEW_G
+                           * (0.7 + 0.6 * fav_term ** 2)
+                           * (0.8 + 0.4 * min(sess / NEW_SESS_BASE, NEW_CAP)))
+        # Change 3: a gated climb multiplier -- rewards a ramp, never punishes a decline.
+        if g.nz >= 2 and sess >= RAMP_SESS_GATE:
+            ramp = d[g.last_nz] / d[g.first_nz]
+            if ramp > 1.0:
+                growth_multiple *= ramp * ramp
+        projected = g.visits + HORIZON * level * growth_multiple
+        score = math.log(projected / SCORE_TARGET) if projected > 0 else -math.inf
+        # Round 3 (method A): day-1 quality bonus -- a newborn that on its
+        # first day already draws a crowd, holds them for a very long
+        # session, and gets favourited is an early breakout signal.
+        if g.age <= 1 and sess >= 25 and g.fav >= 0.05 and d[-1] >= 500:
+            score += 1.1
+
+    # Change 4: an implausibly high favorites share is a warning, in both branches.
+    if g.fav >= FAV_PENALTY_T:
+        score -= FAV_PENALTY
+    return score, level
 
 
-def solve(snapshot):
-    games = snapshot.get("games") or []
-    label, cap, _gray = decide_week(week_metrics(games))
-    if cap == 0:
-        return {"ranked": []}
+def rank(snapshot):
+    games = [Game(raw) for raw in snapshot.get("games", [])]
+    budget = pick_budget(games)
+    if budget <= 0:
+        return []
     scored = []
     for g in games:
-        if (g.get("visits") or 0) >= VISIT_CAP:
-            continue
-        score, level = game_score(g)
-        scored.append((score, level, str(g.get("id"))))
-    # Safety valve: nobody projected above the line -> empty list.
-    if not any(s > 0.0 for s, _lv, _gid in scored):
-        return {"ranked": []}
-    # Score descending; ties by level descending, then id ascending.
-    scored.sort(key=lambda item: (-item[0], -item[1], item[2]))
-    picks = [gid for s, _lv, gid in scored[:cap] if s > 0.0]
-    return {"ranked": picks}
+        if g.visits < VISIT_CAP:
+            score, level = score_game(g)
+            if score > 0.0:
+                scored.append((score, level, g.id))
+    # score desc, then level desc, then id ascending
+    scored.sort(key=lambda row: (-row[0], -row[1], row[2]))
+    return [row[2] for row in scored[:budget]]
+
+
+def run_file(in_path, out_path):
+    with open(in_path, "r", encoding="utf-8") as fh:
+        snapshot = json.load(fh)
+    picks = rank(snapshot)
+    payload = json.dumps({"ranked": picks}, separators=(",", ":"), ensure_ascii=False)
+    with open(out_path, "w", encoding="utf-8") as fh:
+        fh.write(payload + "\n")
 
 
 def main():
+    argv = sys.argv[1:]
+    if len(argv) >= 2:
+        run_file(argv[0], argv[1])
+        return
     in_dir = os.environ.get("MAKEFUN_INPUT_DIR", "/input")
     out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
-    names = sorted(f for f in os.listdir(in_dir) if f.endswith(".in"))
-    if not names:
-        return
-    name = names[0]  # the harness mounts exactly one .in per heat
-    with open(os.path.join(in_dir, name), "r", encoding="utf-8") as fh:
-        snapshot = json.load(fh)
-    answer = solve(snapshot)
-    os.makedirs(out_dir, exist_ok=True)
-    with open(os.path.join(out_dir, name[:-3] + ".out"), "w", encoding="utf-8") as fh:
-        fh.write(json.dumps(answer, separators=(",", ":")))
+    names = sorted(n for n in os.listdir(in_dir) if n.endswith(".in"))
+    for name in names:
+        run_file(os.path.join(in_dir, name), os.path.join(out_dir, name[:-3] + ".out"))
 
 
 if __name__ == "__main__":
